@@ -1,0 +1,131 @@
+x-hardened: &hardened
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  restart: unless-stopped
+  stop_grace_period: 20s
+
+x-api: &api
+  <<: *hardened
+  build: { context: ., dockerfile: apps/api/Dockerfile }
+  depends_on:
+    postgres: { condition: service_healthy }
+    storage-init: { condition: service_completed_successfully }
+
+# Object storage. The browser PUTs uploads and GETs scan levels here directly, by signed URL, so it must be reachable at
+# S3_PUBLIC_ENDPOINT. On AWS, leave S3_ENDPOINT unset and give the bucket a CORS rule for the web app's origin.
+x-s3: &s3
+  S3_BUCKET: ${S3_BUCKET:-scans}
+  S3_REGION: ${S3_REGION:-us-east-1}
+  S3_ENDPOINT: ${S3_ENDPOINT:-http://storage:8333}
+  S3_PUBLIC_ENDPOINT: ${S3_PUBLIC_ENDPOINT:-http://localhost:8333}
+  S3_FORCE_PATH_STYLE: ${S3_FORCE_PATH_STYLE:-true}
+  S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:?set S3_ACCESS_KEY_ID in .env}
+  S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:?set S3_SECRET_ACCESS_KEY in .env}
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: scanshare
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: scanshare
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U scanshare"]
+      interval: 5s
+      retries: 10
+    restart: unless-stopped
+
+  storage:
+    image: chrislusf/seaweedfs:4.59
+    command: ["server", "-s3", "-s3.port=8333", "-dir=/data", "-ip.bind=0.0.0.0", "-master.volumeSizeLimitMB=1024"]
+    environment:
+      # The one identity allowed in; signed URLs are checked against it.
+      AWS_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID}
+      AWS_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY}
+    volumes: [objects:/data]
+    ports: ["${STORAGE_PORT:-8333}:8333"]
+    # The image's own non-root user, from the start: its entrypoint would otherwise switch to it, which needs capabilities.
+    user: "1000:1000"
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    stop_grace_period: 20s
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9333/cluster/healthz"]
+      interval: 5s
+      retries: 20
+
+  storage-init:
+    <<: *hardened
+    build: { context: ., dockerfile: apps/api/Dockerfile }
+    command: ["node", "dist/storage-init.js"]
+    restart: "no"
+    environment:
+      DATABASE_URL: postgres://unused@postgres:5432/unused
+      <<: *s3
+    depends_on:
+      storage: { condition: service_healthy }
+
+  api:
+    <<: *api
+    environment:
+      DATABASE_URL: postgres://scanshare:${POSTGRES_PASSWORD}@postgres:5432/scanshare
+      <<: *s3
+      RATE_LIMIT_PER_MINUTE: ${RATE_LIMIT_PER_MINUTE:-600}
+      WRITE_RATE_LIMIT_PER_MINUTE: ${WRITE_RATE_LIMIT_PER_MINUTE:-60}
+      SHARED_RATE_LIMIT_PER_MINUTE: ${SHARED_RATE_LIMIT_PER_MINUTE:-120}
+      MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-524288000}
+      # The web app is the proxy in front of the API here: it passes on each viewer's address for the share-link limit.
+      TRUST_PROXY: ${TRUST_PROXY:-true}
+      DB_POOL_MAX: ${DB_POOL_MAX:-10}
+      CORS_ORIGINS: ${CORS_ORIGINS:-}
+      SENTRY_DSN: ${SENTRY_DSN:-}
+      APP_ENV: ${APP_ENV:-development}
+      GIT_SHA: ${GIT_SHA:-}
+    ports: ["${API_PORT:-3000}:3000"]
+
+  worker:
+    <<: *api
+    command: ["node", "dist/worker.js"]
+    environment:
+      DATABASE_URL: postgres://scanshare:${POSTGRES_PASSWORD}@postgres:5432/scanshare
+      <<: *s3
+      MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-524288000}
+      MAX_POINTS: ${MAX_POINTS:-3000000}
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-1}
+      DB_POOL_MAX: ${DB_POOL_MAX_WORKER:-3}
+      SENTRY_DSN: ${SENTRY_DSN:-}
+      APP_ENV: ${APP_ENV:-development}
+      GIT_SHA: ${GIT_SHA:-}
+    # A 500 MB file is read whole, plus the sampled points: the memory to give one conversion at a time.
+    mem_limit: 2g
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9091/healthz"]
+      interval: 30s
+
+  web:
+    <<: *hardened
+    build: { context: ., dockerfile: apps/web/Dockerfile }
+    environment:
+      API_URL: http://api:3000
+      # The team's API key; the web app sends it server-side only. Create one with: docker compose exec api node dist/keys.js web
+      WEB_API_KEY: ${WEB_API_KEY:-}
+    ports: ["${WEB_PORT:-3001}:3001"]
+    tmpfs: [/app/apps/web/.next/cache]
+    depends_on:
+      api: { condition: service_healthy }
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    profiles: [monitoring]
+    volumes: ["./ops/prometheus:/etc/prometheus:ro"]
+    ports: ["${PROMETHEUS_PORT:-9090}:9090"]
+    depends_on: [api, worker]
+
+volumes:
+  pgdata:
+  objects:
