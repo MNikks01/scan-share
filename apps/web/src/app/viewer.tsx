@@ -29,7 +29,7 @@ export function Viewer({ view }: { view: View }) {
   const host = useRef<HTMLDivElement>(null);
   const reset = useRef<() => void>(() => {});
   const [loaded, setLoaded] = useState(0);
-  const [size, setSize] = useState(2);
+  const [size, setSize] = useState(3);
   const material = useRef<THREE.PointsMaterial | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -44,8 +44,9 @@ export function Viewer({ view }: { view: View }) {
     const camera = new THREE.PerspectiveCamera(50, el.clientWidth / el.clientHeight, 0.05, 1e6);
     camera.up.set(0, 0, 1); // Surveys are Z-up.
     const controls = new OrbitControls(camera, renderer.domElement);
-    controls.enableDamping = true;
-    const mat = new THREE.PointsMaterial({ size: 2, sizeAttenuation: false, vertexColors: true });
+    // Size is in framebuffer pixels, so it is scaled by the pixel ratio to look the same on a high-density screen.
+    const ratio = renderer.getPixelRatio();
+    const mat = new THREE.PointsMaterial({ size: 3 * ratio, sizeAttenuation: false, vertexColors: true });
     material.current = mat;
 
     const span = view.bounds.max.map((v, i) => v - view.bounds.min[i]!);
@@ -105,10 +106,12 @@ export function Viewer({ view }: { view: View }) {
       renderer.dispose();
       el.removeChild(renderer.domElement);
     };
-  }, [view]);
+    // Keyed on the scan, not the object: a page refresh (after making a link) signs new URLs for the same levels,
+    // and reloading millions of points for that would be wasted.
+  }, [view.id]);
 
   useEffect(() => {
-    if (material.current) material.current.size = size;
+    if (material.current) material.current.size = size * Math.min(window.devicePixelRatio, 2);
   }, [size]);
 
   return (
