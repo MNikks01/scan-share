@@ -72,6 +72,8 @@ describe.skipIf(!adminUrl)("scan-share (Postgres, in-memory storage)", () => {
     const url = new URL(adminUrl!);
     url.pathname = `/${dbName}`;
     pool = new pg.Pool({ connectionString: url.toString(), max: 10 });
+    // Teardown drops the database WITH (FORCE), which can end a client that is still closing.
+    pool.on("error", () => {});
     await migrate(pool);
     build = (env = {}, isShuttingDown) =>
       buildApp({
